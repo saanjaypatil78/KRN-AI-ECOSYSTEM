@@ -1,6 +1,7 @@
 import asyncio
+import logging
 from meme_scanner.alerts.telegram import TelegramAlert
-from meme_scanner.config import APP, validate_config
+from meme_scanner.config import APP, STRATEGY, validate_config
 from meme_scanner.criteria.checker import CriteriaChecker
 from meme_scanner.infra.cache import TTLCache
 from meme_scanner.models import TokenSnapshot
@@ -8,6 +9,8 @@ from meme_scanner.scanners.dexscreener import DexScreenerScanner
 from meme_scanner.scanners.gmgn import GMGNScanner
 from meme_scanner.scanners.helius import HeliusScanner
 from meme_scanner.scanners.pump_fun import PumpFunScanner
+
+logger = logging.getLogger(__name__)
 
 
 class MemeScannerApp:
@@ -19,6 +22,8 @@ class MemeScannerApp:
         self.helius = HeliusScanner(APP.helius_api_key)
         self.criteria = CriteriaChecker()
         self.alert = TelegramAlert(APP.telegram_bot_token, APP.telegram_chat_id)
+        self._scanning: bool = True
+        self._signals_sent: int = 0
 
     async def start(self) -> None:
         validate_config()
@@ -27,6 +32,7 @@ class MemeScannerApp:
         await self.gmgn.init_session()
         await self.helius.init_session()
         await self.alert.init_session()
+        await self.alert.send_message("🤖 *KRN Meme Scanner online*\\.\nSend /help for available commands\\.")
 
     async def stop(self) -> None:
         await self.pump.close_session()
@@ -52,17 +58,84 @@ class MemeScannerApp:
             passed, flags, metrics = self.criteria.check(snapshot)
             if passed:
                 await self.alert.send_signal(snapshot.symbol, snapshot.mint, flags, metrics)
+                self._signals_sent += 1
             self.cache.mark_seen(f"seen:{mint}", ttl_seconds=86400)
+
+    async def _handle_command(self, text: str) -> None:
+        cmd = text.strip().split()[0].lower().lstrip("/")
+        if "@" in cmd:
+            cmd = cmd.split("@")[0]
+
+        esc = self.alert.escape
+
+        if cmd == "start":
+            self._scanning = True
+            await self.alert.send_message("✅ Scanner *started*\\.")
+        elif cmd == "stop":
+            self._scanning = False
+            await self.alert.send_message("⏹ Scanner *stopped*\\.")
+        elif cmd == "status":
+            state = "🟢 Running" if self._scanning else "🔴 Stopped"
+            msg = (
+                f"*Scanner Status*\n"
+                f"State: {state}\n"
+                f"Signals sent: {esc(str(self._signals_sent))}\n"
+                f"Scan interval: {esc(str(APP.scan_interval_seconds))}s"
+            )
+            await self.alert.send_message(msg)
+        elif cmd == "settings":
+            msg = (
+                f"*Strategy Settings*\n"
+                f"MC range: {esc(str(STRATEGY.min_market_cap))}–{esc(str(STRATEGY.max_market_cap))}\n"
+                f"Min vol 24h: {esc(str(STRATEGY.min_volume_24h))}\n"
+                f"Max dev %: {esc(str(STRATEGY.max_dev_percent))}\n"
+                f"Max sniper %: {esc(str(STRATEGY.max_sniper_percent))}\n"
+                f"Max insider %: {esc(str(STRATEGY.max_insider_percent))}\n"
+                f"Min holders: {esc(str(STRATEGY.min_holders))}\n"
+                f"Trailing stop: {esc(str(STRATEGY.trailing_stop))}\n"
+                f"Require migration: {esc(str(STRATEGY.require_migration))}"
+            )
+            await self.alert.send_message(msg)
+        elif cmd == "help":
+            msg = (
+                "*Available Commands*\n"
+                "/start \\- Start the scanner\n"
+                "/stop \\- Stop the scanner\n"
+                "/status \\- Show scanner status and signal count\n"
+                "/settings \\- Show current strategy settings\n"
+                "/help \\- Show this message"
+            )
+            await self.alert.send_message(msg)
+
+    async def _scanner_loop(self) -> None:
+        while True:
+            if self._scanning:
+                try:
+                    await self.scan_once()
+                except Exception as exc:
+                    logger.exception("Error during scan: %s", exc)
+            await asyncio.sleep(APP.scan_interval_seconds)
+
+    async def _command_loop(self) -> None:
+        while True:
+            try:
+                updates = await self.alert.get_updates()
+                for update in updates:
+                    msg = update.get("message") or {}
+                    text = msg.get("text") or ""
+                    if text.startswith("/"):
+                        await self._handle_command(text)
+            except Exception as exc:
+                logger.exception("Error in command loop: %s", exc)
 
     async def run(self) -> None:
         await self.start()
         try:
-            while True:
-                await self.scan_once()
-                await asyncio.sleep(APP.scan_interval_seconds)
+            await asyncio.gather(self._scanner_loop(), self._command_loop())
         finally:
             await self.stop()
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     asyncio.run(MemeScannerApp().run())
