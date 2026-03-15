@@ -3,6 +3,7 @@ import logging
 from meme_scanner.alerts.telegram import TelegramAlert
 from meme_scanner.config import APP, STRATEGY, validate_config
 from meme_scanner.criteria.checker import CriteriaChecker
+from meme_scanner.engine.trade_state import TradeState
 from meme_scanner.infra.cache import TTLCache
 from meme_scanner.models import TokenSnapshot
 from meme_scanner.scanners.dexscreener import DexScreenerScanner
@@ -11,6 +12,9 @@ from meme_scanner.scanners.helius import HeliusScanner
 from meme_scanner.scanners.pump_fun import PumpFunScanner
 
 logger = logging.getLogger(__name__)
+
+_WIN_MULTIPLIER = 2.0   # pnl multiple that counts as a winning trade
+_LOSS_MULTIPLIER = 0.5  # pnl multiple that counts as a losing trade
 
 
 class MemeScannerApp:
@@ -22,8 +26,11 @@ class MemeScannerApp:
         self.helius = HeliusScanner(APP.helius_api_key)
         self.criteria = CriteriaChecker()
         self.alert = TelegramAlert(APP.telegram_bot_token, APP.telegram_chat_id)
+        self.trade_state = TradeState()
         self._scanning: bool = True
         self._signals_sent: int = 0
+        self._wins: int = 0
+        self._losses: int = 0
 
     async def start(self) -> None:
         validate_config()
@@ -57,7 +64,8 @@ class MemeScannerApp:
             snapshot = TokenSnapshot(**merged)
             passed, flags, metrics = self.criteria.check(snapshot)
             if passed:
-                await self.alert.send_signal(snapshot.symbol, snapshot.mint, flags, metrics)
+                pos_size = self.trade_state.next_position_size()
+                await self.alert.send_signal(snapshot.symbol, snapshot.mint, flags, metrics, pos_size)
                 self._signals_sent += 1
             self.cache.mark_seen(f"seen:{mint}", ttl_seconds=86400)
 
@@ -84,6 +92,7 @@ class MemeScannerApp:
             )
             await self.alert.send_message(msg)
         elif cmd == "settings":
+            steps = ", ".join(f"{s:.1f}" for s in STRATEGY.martingale_steps)
             msg = (
                 f"*Strategy Settings*\n"
                 f"MC range: {esc(str(STRATEGY.min_market_cap))}–{esc(str(STRATEGY.max_market_cap))}\n"
@@ -93,16 +102,47 @@ class MemeScannerApp:
                 f"Max insider %: {esc(str(STRATEGY.max_insider_percent))}\n"
                 f"Min holders: {esc(str(STRATEGY.min_holders))}\n"
                 f"Trailing stop: {esc(str(STRATEGY.trailing_stop))}\n"
+                f"Martingale steps: {esc(steps)} SOL\n"
                 f"Require migration: {esc(str(STRATEGY.require_migration))}"
             )
             await self.alert.send_message(msg)
+        elif cmd == "pnl":
+            pos_size = self.trade_state.next_position_size()
+            msg = (
+                f"*📊 Trade Summary*\n"
+                f"Signals sent: {esc(str(self._signals_sent))}\n"
+                f"Wins: {esc(str(self._wins))}\n"
+                f"Losses: {esc(str(self._losses))}\n"
+                f"Martingale step: {esc(str(self.trade_state.consecutive_losses))}\n"
+                f"Next position: {esc(f'{pos_size:.2f}')} SOL"
+            )
+            await self.alert.send_message(msg)
+        elif cmd == "win":
+            self._wins += 1
+            self.trade_state.register_trade_result(_WIN_MULTIPLIER)
+            pos_size = self.trade_state.next_position_size()
+            await self.alert.send_message(
+                f"🏆 Win recorded\\! Martingale reset\\.\n"
+                f"Next position: {esc(f'{pos_size:.2f}')} SOL"
+            )
+        elif cmd == "loss":
+            self._losses += 1
+            self.trade_state.register_trade_result(_LOSS_MULTIPLIER)
+            pos_size = self.trade_state.next_position_size()
+            await self.alert.send_message(
+                f"💀 Loss recorded\\. Martingale step: {esc(str(self.trade_state.consecutive_losses))}\\.\n"
+                f"Next position: {esc(f'{pos_size:.2f}')} SOL"
+            )
         elif cmd == "help":
             msg = (
                 "*Available Commands*\n"
                 "/start \\- Start the scanner\n"
                 "/stop \\- Stop the scanner\n"
-                "/status \\- Show scanner status and signal count\n"
-                "/settings \\- Show current strategy settings\n"
+                "/status \\- Show scanner status\n"
+                "/settings \\- Show strategy settings\n"
+                "/pnl \\- Show wins/losses and martingale step\n"
+                "/win \\- Record a winning trade\n"
+                "/loss \\- Record a losing trade\n"
                 "/help \\- Show this message"
             )
             await self.alert.send_message(msg)
