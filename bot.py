@@ -39,7 +39,9 @@ class MemeScannerApp:
         await self.gmgn.init_session()
         await self.helius.init_session()
         await self.alert.init_session()
-        await self.alert.send_message("🤖 *KRN Meme Scanner online*\\.\nSend /help for available commands\\.")
+        online = self.alert.escape("KRN Meme Scanner online.")
+        help_hint = self.alert.escape("Send /help for available commands.")
+        await self.alert.send_message(f"🤖 *{online}*\n{help_hint}")
 
     async def stop(self) -> None:
         await self.pump.close_session()
@@ -167,6 +169,7 @@ class MemeScannerApp:
                         await self._handle_command(text)
             except Exception as exc:
                 logger.exception("Error in command loop: %s", exc)
+                await asyncio.sleep(5)
 
     async def run(self) -> None:
         await self.start()
