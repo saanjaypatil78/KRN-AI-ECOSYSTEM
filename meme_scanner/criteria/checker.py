@@ -11,6 +11,7 @@ class CriteriaChecker:
             "dev_pct": token.dev_hold_percent,
             "sniper_pct": token.sniper_hold_percent,
             "insider_pct": token.insider_hold_percent,
+            "top_10_pct": token.top_10_hold_percent,
             "migrated": token.migrated,
             "single_candle": token.single_candle,
             "candle_high_break": token.candle_high_break,
